@@ -2,11 +2,16 @@ import os
 import time
 import json
 import logging
+from pathlib import Path
+import requests
+from dotenv import load_dotenv
 from openai import OpenAI
 from anthropic import Anthropic
 import google.generativeai as genai
 
 logger = logging.getLogger(__name__)
+
+BASE_DIR = Path(__file__).resolve().parent.parent
 
 def is_key_valid(key, provider_name):
     """
@@ -79,26 +84,79 @@ class LLMProviderService:
     def get_gemini_stream(messages, api_key):
         if not is_key_valid(api_key, "Gemini"):
             raise AIServiceException("Gemini API key is missing or invalid.")
-        try:
-            genai.configure(api_key=api_key)
-            model = genai.GenerativeModel("gemini-3.5-flash")
-            
-            # Map Django messages to Gemini contents structure
-            # Gemini roles: 'user' and 'model'
-            contents = []
-            for m in messages:
-                role = 'user' if m['role'] in ['user', 'system'] else 'model'
-                contents.append({
-                    "role": role,
-                    "parts": [{"text": m['content']}]
-                })
-            
-            response = model.generate_content(contents, stream=True)
-            for chunk in response:
-                yield chunk.text or ""
-        except Exception as e:
-            logger.error(f"Gemini Stream Error: {e}")
-            raise AIServiceException(f"Gemini service error: {str(e)}")
+        
+        # Prepare system instruction and contents alternating user/model
+        system_instruction = ""
+        contents = []
+        for m in messages:
+            if m.get('role') == 'system':
+                system_instruction = m.get('content', '')
+            else:
+                role = 'user' if m.get('role') in ['user'] else 'model'
+                # Merge consecutive messages with the same role to strictly satisfy Gemini's multi-turn validation
+                if contents and contents[-1]['role'] == role:
+                    contents[-1]['parts'][0]['text'] += f"\n\n{m['content']}"
+                else:
+                    contents.append({
+                        "role": role,
+                        "parts": [{"text": m['content']}]
+                    })
+        
+        if not contents:
+            contents = [{"role": "user", "parts": [{"text": "Hello"}]}]
+
+        # Direct Google AI REST Streaming - highly reliable with newest AQ. authentication keys
+        models_to_try = [
+            'gemini-3.5-flash-lite',
+            'gemini-3.1-flash-lite',
+            'gemini-3.5-flash',
+            'gemini-flash-latest'
+        ]
+        last_error = None
+
+        for model_name in models_to_try:
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:streamGenerateContent?alt=sse&key={api_key}"
+                headers = {"Content-Type": "application/json"}
+                payload = {"contents": contents}
+                if system_instruction:
+                    payload["system_instruction"] = {
+                        "parts": [{"text": system_instruction}]
+                    }
+
+                res = requests.post(url, headers=headers, json=payload, stream=True, timeout=25)
+                if res.status_code != 200:
+                    last_error = f"{model_name} HTTP {res.status_code}: {res.text[:150]}"
+                    logger.warning(f"Gemini {model_name} failed with status {res.status_code}, trying next model...")
+                    continue
+
+                rest_yielded = False
+                for line in res.iter_lines():
+                    if line:
+                        decoded = line.decode('utf-8', errors='ignore')
+                        if decoded.startswith("data: "):
+                            raw_data = decoded[6:].strip()
+                            try:
+                                chunk_json = json.loads(raw_data)
+                                candidates = chunk_json.get("candidates", [])
+                                if candidates:
+                                    parts = candidates[0].get("content", {}).get("parts", [])
+                                    for part in parts:
+                                        text_val = part.get("text", "")
+                                        if text_val:
+                                            rest_yielded = True
+                                            yield text_val
+                            except Exception:
+                                pass
+                
+                if rest_yielded:
+                    return # Successfully finished streaming response!
+            except Exception as model_err:
+                last_error = str(model_err)
+                logger.warning(f"Error querying Gemini {model_name}: {model_err}")
+                continue
+
+        raise AIServiceException(f"All Gemini models failed. Details: {last_error}")
 
     @staticmethod
     def get_openrouter_stream(messages, api_key):
@@ -164,6 +222,9 @@ class UnifiedChatManager:
         If all providers fail (or keys are missing), it uses Mock mode for the requested provider.
         Yields JSON data chunks so the client can monitor stream events and fallback states.
         """
+        # Ensure latest .env keys are always reloaded dynamically
+        load_dotenv(BASE_DIR / '.env', override=True)
+
         fallback_chain = cls.get_fallback_order(provider)
         tried_providers = []
         active_provider = None

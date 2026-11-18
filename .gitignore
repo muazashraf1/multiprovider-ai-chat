@@ -1,3 +1,6 @@
+# Internal Documentation
+PROJECT_DOCUMENTATION.md
+
 # Python
 venv/
 __pycache__/
@@ -62,6 +65,9 @@ Thumbs.db
 .gemini/
 
 
+
+# Internal Documentation
+PROJECT_DOCUMENTATION.md
 
 # Python
 _pycache_/

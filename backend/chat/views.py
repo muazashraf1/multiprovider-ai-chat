@@ -63,13 +63,13 @@ def stream_chat(request):
     conversation_id = data.get('conversation_id')
 
     if not prompt:
-        return Response({"error": "Prompt is required"}, status=status.HTTP_400_BAD_ERROR)
+        return Response({"error": "Prompt is required"}, status=status.HTTP_400_BAD_REQUEST)
     if not provider:
-        return Response({"error": "Provider is required"}, status=status.HTTP_400_BAD_ERROR)
+        return Response({"error": "Provider is required"}, status=status.HTTP_400_BAD_REQUEST)
 
     provider = provider.lower()
     if provider not in ['openai', 'claude', 'gemini', 'openrouter']:
-        return Response({"error": "Invalid provider"}, status=status.HTTP_400_BAD_ERROR)
+        return Response({"error": "Invalid provider"}, status=status.HTTP_400_BAD_REQUEST)
 
     # 1. Fetch or create the conversation
     if conversation_id:
@@ -102,9 +102,10 @@ def stream_chat(request):
         "content": "You are a helpful, professional, and friendly AI assistant. Give concise and detailed formatting."
     })
     
-    # We skip the user message we just saved since it's added at the end,
-    # and load past history
-    for msg in history_messages.exclude(id=user_message.id)[:10]:
+    # Retrieve recent past history (up to last 10 messages)
+    recent_past = list(conversation.messages.exclude(id=user_message.id).order_by('-created_at')[:10])
+    recent_past.reverse()
+    for msg in recent_past:
         llm_history.append({
             "role": "user" if msg.sender == 'user' else "assistant",
             "content": msg.content
